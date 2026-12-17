@@ -4,4 +4,5 @@
 .piolibdeps
 .clang_complete
 .gcc-flags.json
+include/credentials*.h
 include/WiFi_credentials*.h

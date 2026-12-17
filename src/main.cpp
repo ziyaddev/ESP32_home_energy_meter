@@ -3,9 +3,11 @@
 #include <WiFi.h>
 #include <WiFiAP.h>
 #include <WiFiClient.h>
-#include <WiFi_credentials.h>
+#include <ESPmDNS.h>
+#include <credentials.h>
 #include <EspDash.h>
 #include <esp_task_wdt.h>
+
 
 #include <AsyncTCP.h>
 #include <ESPAsyncWebServer.h>
@@ -19,13 +21,14 @@
 #include <InfluxDbClient.h>
 #include "ca_certs.h"
 
-// Dashboard login (OTA is behind it). Override in WiFi_credentials.h.
-#ifndef DASH_USER
-#define DASH_USER "admin"
+// Dashboard login, which also protects OTA on /update: defined in credentials.h (gitignored).
+// No default on purpose: a known password would let anyone on the LAN reflash the board.
+#if !defined(DASH_USER) || !defined(DASH_PASSWORD)
+#error "Define DASH_USER and DASH_PASSWORD in include/credentials.h"
 #endif
-#ifndef DASH_PASSWORD
-#define DASH_PASSWORD "admin"
-#endif
+constexpr bool same_str(const char *a, const char *b) { return *a == *b && (*a == '\0' || same_str(a + 1, b + 1)); }
+static_assert(!same_str(DASH_USER, "A_REMPLIR") && !same_str(DASH_PASSWORD, "A_REMPLIR"),
+              "Fill DASH_USER / DASH_PASSWORD in include/credentials.h");
 
 struct WifiNetwork { const char *ssid; const char *password; };
 static const WifiNetwork wifi_networks[] = { WIFI_NETWORKS };
@@ -85,6 +88,13 @@ InfluxDBClient influxDBclient(INFLUXDB_URL, INFLUXDB_ORG, INFLUXDB_BUCKET, INFLU
 #define IOT_METER_TYPE  "energy_meter"
 #define IOT_METER_ID    "socomec_main"
 #define IOT_NODE_ID     "esp32_socomec"   // also used as device_id
+
+// Network identity: DHCP hostname + mDNS name (http://esp32-socomec.local, OTA on /update).
+// Must be unique among the ESP32s on the LAN; DNS names can't contain '_'.
+#define NODE_HOSTNAME   "esp32-socomec"
+#ifndef FW_VERSION
+#define FW_VERSION      "unknown"         // set by scripts/fw_version.py (git describe)
+#endif
 
 // One bit per Modbus token: telemetry is only pushed once every register has been read,
 // so the cumulative energy indexes never go back to 0 after a reboot.
@@ -237,6 +247,10 @@ void setup()
   Serial.begin(115200);
   while (!Serial) {}
   Serial.printf("__ SERIAL OK __\n");
+  Serial.printf("Node %s | FW %s | MAC %s\n", NODE_HOSTNAME, FW_VERSION, WiFi.macAddress().c_str());
+
+  // Before any WiFi.mode()/begin(): the hostname is applied when the STA interface starts
+  WiFi.setHostname(NODE_HOSTNAME);
 
   dash.autoConnect();
 
@@ -296,6 +310,19 @@ void setup()
   Serial.println(WiFi.dnsIP(0));
   Serial.print("DNS 2 : ");
   Serial.println(WiFi.dnsIP(1));
+
+  // mDNS: find each board by name and identify it (avahi-browse -rt _http._tcp / dns-sd -B _http._tcp)
+  if (MDNS.begin(NODE_HOSTNAME)) {
+    MDNS.setInstanceName(NODE_HOSTNAME);
+    MDNS.addService("http", "tcp", 80);
+    MDNS.addServiceTxt("http", "tcp", "node", IOT_NODE_ID);
+    MDNS.addServiceTxt("http", "tcp", "asset", IOT_METER_ID);
+    MDNS.addServiceTxt("http", "tcp", "fw", FW_VERSION);
+    MDNS.addServiceTxt("http", "tcp", "ota", "/update");
+    Serial.printf("mDNS : http://%s.local\n", NODE_HOSTNAME);
+  } else {
+    Serial.println("mDNS init failed");
+  }
 
   // Accurate time is necessary for certificate validation and writing in batches
   // For the fastest time sync find NTP servers in your area: https://www.pool.ntp.org/zone/
