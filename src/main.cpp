@@ -592,9 +592,14 @@ void Task_push_to_influxdb(void *pvParameters) // This is a task.
 {
   (void)pvParameters;
 
+  // Fixed 1 s cadence: vTaskDelay() after the HTTPS write made the period 1 s + write time (~1.5 s).
+  // xTaskDelayUntil() schedules from the previous wake-up; if a write overruns, it resyncs at once.
+  TickType_t last_wake = xTaskGetTickCount();
+
   while (1) // A Task shall never return or exit.
   {
-    vTaskDelay(pdMS_TO_TICKS(1000));
+    if (!xTaskDelayUntil(&last_wake, pdMS_TO_TICKS(1000)))
+      last_wake = xTaskGetTickCount(); // overrun: don't burst to catch up
 
     if (!ENABLE_INFLUXDB)
       continue;
